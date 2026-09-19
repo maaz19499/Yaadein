@@ -88,7 +88,7 @@ async def confirm_media_upload(
             event_id=existing_media.event_id,
             uploaded_by=existing_media.uploaded_by,
             guest_session_id=existing_media.guest_session_id,
-            type=existing_media.type or "photo",
+            type=existing_media.type or "image",
             status=existing_media.status or "ready",
             url=f"https://cdn.yaadein.com/{existing_media.r2_object_key}" if existing_media.r2_object_key else None,
             thumbnail_url=existing_media.thumbnail_url or (f"https://cdn.yaadein.com/{existing_media.r2_object_key}" if existing_media.r2_object_key else None),
@@ -126,7 +126,11 @@ async def confirm_media_upload(
 
     _, ext = os.path.splitext(payload.r2_object_key)
     is_video = ext.lower() in (".mp4", ".mov", ".avi", ".mkv", ".webm")
-    media_type = "video" if is_video else "photo"
+    if payload.type:
+        raw_type = payload.type.strip().lower()
+        media_type = "video" if raw_type == "video" or is_video else "image"
+    else:
+        media_type = "video" if is_video else "image"
 
     # 5. Create Database record
     new_media = Media(
@@ -152,7 +156,7 @@ async def confirm_media_upload(
             process_video_upload.delay(str(payload.event_id), str(new_media.id))
         except Exception:
             pass
-    elif media_type in ("photo", "image"):
+    elif media_type in ("image", "photo"):
         try:
             from src.workers.tasks.media import process_image_upload
 
@@ -168,7 +172,7 @@ async def confirm_media_upload(
         event_id=new_media.event_id,
         uploaded_by=new_media.uploaded_by,
         guest_session_id=new_media.guest_session_id,
-        type=new_media.type or "photo",
+        type=new_media.type or "image",
         status=new_media.status or "ready",
         url=f"https://cdn.yaadein.com/{new_media.r2_object_key}",
         thumbnail_url=new_media.thumbnail_url or f"https://cdn.yaadein.com/{new_media.r2_object_key}",

@@ -561,7 +561,7 @@ async def get_gallery(
             event_id=m.event_id,
             uploaded_by=m.uploaded_by,
             guest_session_id=m.guest_session_id,
-            type=m.type or "photo",
+            type=m.type or "image",
             status=m.status or "ready",
             url=f"https://cdn.yaadein.com/{m.r2_object_key}" if m.r2_object_key else None,
             thumbnail_url=m.thumbnail_url or (f"https://cdn.yaadein.com/{m.r2_object_key}" if m.r2_object_key else None),

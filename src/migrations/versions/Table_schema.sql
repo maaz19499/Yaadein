@@ -84,7 +84,7 @@ CREATE TABLE media (
   event_id           uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
   uploaded_by        uuid REFERENCES users(id) ON DELETE SET NULL,
   guest_session_id   uuid,
-  type               text CHECK (type IN ('photo', 'image', 'video')),
+  type               text CHECK (type IN ('image', 'video')),
   r2_object_key      text NOT NULL,
   idempotency_key    text NOT NULL,
   status             text DEFAULT 'visible' CHECK (status IN ('pending_verify', 'scanning', 'processing', 'visible', 'rejected', 'duplicate')),
