@@ -1,6 +1,7 @@
 from datetime import datetime
 import uuid
 from sqlalchemy import String, DateTime, ForeignKey, Numeric, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 from decimal import Decimal
 from src.models.base import Base
@@ -24,6 +25,7 @@ class Payment(Base):
     order_id: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
     razorpay_payment_id: Mapped[str | None] = mapped_column(String, nullable=True)
     upgrade_trigger: Mapped[str | None] = mapped_column(String, nullable=True)
+    add_on_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

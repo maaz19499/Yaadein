@@ -1,5 +1,5 @@
 import uuid
-from typing import Any
+from typing import Any, NamedTuple
 import jwt
 from jwt import PyJWKClient
 from fastapi import Depends, HTTPException, status, Header
@@ -12,6 +12,7 @@ from src.models.user import User
 from src.models.guest import Guest
 
 security = HTTPBearer()
+optional_security = HTTPBearer(auto_error=False)
 
 # Initialize JWK Client helper
 def get_jwks_client() -> PyJWKClient | None:
@@ -98,6 +99,94 @@ async def get_current_user(
     return user
 
 
+async def get_optional_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(optional_security),
+    db: AsyncSession = Depends(get_db),
+) -> User | None:
+    """The authenticated user, or None for anonymous/invalid credentials (public routes)."""
+    if credentials is None:
+        return None
+    try:
+        payload = decode_supabase_token(credentials.credentials)
+        user_id = uuid.UUID(str(payload.get("sub")))
+    except (jwt.PyJWTError, ValueError):
+        return None
+    result = await db.execute(select(User).where(User.id == user_id))
+    return result.scalar_one_or_none()
+
+
+class Viewer:
+    """Who is asking to see an event's content: a logged-in user and/or a guest session."""
+
+    def __init__(
+        self,
+        user: User | None,
+        guest_session_id: uuid.UUID | None,
+        guest_event_id: uuid.UUID | None,
+    ):
+        self.user = user
+        self.guest_session_id = guest_session_id
+        self.guest_event_id = guest_event_id
+
+
+async def get_viewer(
+    user: User | None = Depends(get_optional_user),
+    x_guest_session_id: str | None = Header(None, alias="X-Guest-Session-ID"),
+    x_event_id: str | None = Header(None, alias="X-Event-ID"),
+) -> Viewer:
+    guest_session_id: uuid.UUID | None = None
+    guest_event_id: uuid.UUID | None = None
+    if x_guest_session_id and x_event_id:
+        try:
+            guest_session_id = uuid.UUID(x_guest_session_id)
+            guest_event_id = uuid.UUID(x_event_id)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid UUID format in headers.",
+            )
+
+    if user is None and guest_session_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Provide a Bearer JWT or guest headers (X-Guest-Session-ID and X-Event-ID).",
+        )
+    return Viewer(user, guest_session_id, guest_event_id)
+
+
+class EventAccess(NamedTuple):
+    key: str  # stable identifier, usable as a rate-limit key
+    guest_session_id: uuid.UUID | None  # None for the host/admin
+
+
+async def authorize_event_viewer(
+    db: AsyncSession, event_id: uuid.UUID, host_id: uuid.UUID | None, viewer: Viewer
+) -> EventAccess:
+    """Allow the event's host, an admin, or a guest registered for this event.
+
+    Raises 403 otherwise.
+    """
+    if viewer.user and (viewer.user.id == host_id or viewer.user.role == "admin"):
+        return EventAccess(f"user:{viewer.user.id}", None)
+
+    if viewer.guest_session_id and viewer.guest_event_id == event_id:
+        result = await db.execute(
+            select(Guest.id).where(
+                Guest.event_id == event_id,
+                Guest.guest_session_id == viewer.guest_session_id,
+            )
+        )
+        if result.scalar_one_or_none() is not None:
+            return EventAccess(
+                f"guest:{viewer.guest_session_id}", viewer.guest_session_id
+            )
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="You do not have access to this event. Join it with its PIN first.",
+    )
+
+
 async def get_upload_identity(
     authorization: str | None = Header(None),
     x_guest_session_id: str | None = Header(None, alias="X-Guest-Session-ID"),
@@ -160,3 +249,25 @@ async def get_upload_identity(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Authentication required. Provide either standard Bearer JWT or guest headers (X-Guest-Session-ID and X-Event-ID).",
     )
+
+
+async def authorize_identity_for_event(
+    db: AsyncSession,
+    identity: UploadIdentity,
+    event_id: uuid.UUID,
+    host_id: uuid.UUID | None,
+    detail: str = "Not authorized to access this event.",
+) -> None:
+    """Allow the event's host, an admin, or a guest registered for this event."""
+    if identity.user_id:
+        if identity.user_id == host_id:
+            return
+        role = (
+            await db.execute(select(User.role).where(User.id == identity.user_id))
+        ).scalar_one_or_none()
+        if role == "admin":
+            return
+    elif identity.guest_session_id and identity.event_id == event_id:
+        return
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+

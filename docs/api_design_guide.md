@@ -117,9 +117,12 @@ Creates a new event with initial configuration.
   "isWedding": true,
   "shareUrl": "/e/rohan-priya-wedding-4k9z",
   "guestPin": "4821",
+  "hasPin": true,
   "createdAt": "2026-08-22T14:00:00.000Z"
 }
 ```
+
+> **PIN visibility:** `guestPin` is only returned to the event's host or an admin. For everyone else (including `GET /events/slug/{slug}` and unauthenticated callers) it is `null`/omitted; use `hasPin` to decide whether to show the PIN gate. A PIN must be exactly 4 digits (`^\d{4}$`), otherwise `422`.
 
 ### `PATCH /events/{event_id}` (Update Event)
 Performs partial updates on an event. Used for editing event details, updating cover photos, or changing PIN.
@@ -197,71 +200,51 @@ Generates and returns the QR code asset URL and pre-formatted share links.
 
 ## 3. Payments & Checkout (Razorpay Integration)
 
-### `POST /payments/events/{event_id}/status` *(Primary Frontend Endpoint)*
-Updates the payment status for an event after the frontend completes checkout. When `status` is set to `"success"`, **the backend automatically activates the corresponding event (`event.status = "active"`)**.
+Prices are computed **server-side** from `src/core/plans.py`. The client never sends an amount, and a payment can only become `success` through a verified Razorpay signature (checkout or webhook). All amounts on the wire are in **paise** (`amountPaise`); `PaymentResponse.amount` is the stored rupee value.
+
+Flow: `POST /payments/orders` -> Razorpay Checkout in the browser -> `POST /payments/verify` (and, independently, Razorpay calls `POST /payments/webhook`). Both paths are idempotent and activate the event once.
+
+### `POST /payments/orders`
+Creates a Razorpay order for an event that is still `pending`, priced from the event's plan plus add-ons.
 
 - **Auth**: Required (`Bearer <JWT>`, Host/Owner)
-- **Request Body**:
-```json
-{
-  "status": "success",
-  "orderId": "order_OD12345678",
-  "razorpayPaymentId": "pay_P12345678",
-  "razorpaySignature": "optional_signature_hash"
-}
-```
-*(Accepted `status` values: `"pending"`, `"success"`, `"failed"`, `"refunded"`)*
+- **Request Body**: `{ "eventId": "<uuid>", "addOnIds": ["qr_2_days"] }`
+- **Response `201 Created`**: `{ "paymentId", "orderId", "amountPaise", "currency": "INR", "keyId" }`
+- **Errors**: `400` unknown add-on or plan not purchasable online, `403` not the host, `404` event not found, `409` event is not pending, `502` Razorpay failure, `503` Razorpay not configured.
 
-- **Response `200 OK`**:
-```json
-{
-  "id": "b1a2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
-  "userId": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
-  "eventId": "e3b0c442-98fc-11ee-b9d1-0242ac120002",
-  "plan": "premium",
-  "amount": 499.00,
-  "status": "success",
-  "orderId": "order_OD12345678",
-  "razorpayPaymentId": "pay_P12345678",
-  "eventStatus": "active",
-  "createdAt": "2026-08-22T14:02:00.000Z"
-}
-```
+### `POST /payments/verify`
+Verifies the Razorpay checkout signature (`HMAC-SHA256(orderId|paymentId)`), marks the payment `success`, and activates the event. The paid storage/upload window starts at this moment.
+
+- **Auth**: Required (`Bearer <JWT>`, the user who created the order)
+- **Request Body**: `{ "razorpayOrderId", "razorpayPaymentId", "razorpaySignature" }`
+- **Response `200 OK`**: `PaymentResponse` (`eventStatus: "active"`). Repeating the call returns the same result without extending expiry.
+- **Errors**: `400` invalid signature, `403` not the paying user, `404` unknown order, `409` refunded, `503` not configured.
+
+### `POST /payments/webhook`
+Razorpay server-to-server events (`payment.captured`, `payment.failed`). No JWT; authenticated by the `X-Razorpay-Signature` header (HMAC-SHA256 of the raw body with `RAZORPAY_WEBHOOK_SECRET`). Unknown orders are acknowledged with `200`; an invalid signature returns `400`.
 
 ### `GET /payments/events/{event_id}`
-Retrieves the latest payment record and status for an event.
+Latest payment record for an event.
 
 - **Auth**: Required (`Bearer <JWT>`, Host/Owner)
-- **Response `200 OK`**: `PaymentResponse` object.
+- **Response `200 OK`**: `PaymentResponse`.
 
-### `PATCH /payments/{payment_id}/status`
-Updates payment status directly by payment record UUID. Also updates the linked event to `"active"` if status is `"success"`.
+> Removed: `POST /payments/events/{event_id}/status`, `PATCH /payments/{payment_id}/status` and `POST /payments`. They let a host mark a payment `success` and activate an event without paying. `PATCH /events/{id}` also no longer accepts `status` or `plan` from hosts (admin only).
 
-- **Auth**: Required (`Bearer <JWT>`, Host/Owner)
-- **Request Body**: `PaymentStatusUpdateRequest`
-- **Response `200 OK`**: Updated `PaymentResponse` object.
-
-### `POST /payments`
-Explicitly registers a new pending payment record for an event.
-
-- **Auth**: Required (`Bearer <JWT>`, Host/Owner)
-- **Request Body**:
-```json
-{
-  "eventId": "e3b0c442-98fc-11ee-b9d1-0242ac120002",
-  "plan": "premium",
-  "amount": 499.00,
-  "orderId": "order_OD12345678"
-}
-```
-- **Response `201 Created`**: `PaymentResponse` object.
+### Configuration
+`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`. Order and verify return `503` until set.
 
 ---
-
 ## 4. Guest PIN Gate & Registration
 
+Access to an event's gallery, face search, albums, downloads and uploads is granted by **registering as a guest**. If the event has a PIN, registration requires it; the server is the only place the PIN is checked.
+
+Guests then identify themselves on every request with the headers `X-Guest-Session-ID` and `X-Event-ID` (the same `guestSessionId` and the event UUID used at registration). Hosts and admins use their `Bearer <JWT>` instead.
+
+**PIN throttling:** attempts are counted per event and client IP (`GUEST_PIN_MAX_ATTEMPTS` per `GUEST_PIN_WINDOW_SECONDS`, default 5 per 15 minutes). Once exceeded, both endpoints below return `429` with a `Retry-After` header, even for the correct PIN. A correct PIN resets the counter. Behind a reverse proxy, run uvicorn with `--proxy-headers` and `FORWARDED_ALLOW_IPS`, otherwise all guests share one bucket. If Redis is unavailable the limiter fails open.
+
 ### `POST /events/{event_id}/authenticate` (Verify PIN)
-Validates the 4-digit PIN entered by guests on the event gate screen before granting upload access.
+Optional pre-check for the gate screen. It does **not** grant access by itself; registering does.
 
 - **Auth**: Public
 - **Request Body**:
@@ -277,20 +260,23 @@ Validates the 4-digit PIN entered by guests on the event gate screen before gran
   "message": "Authenticated successfully"
 }
 ```
+- **Response `403 Forbidden`**: wrong PIN. **`429`**: too many attempts.
 
 ### `POST /events/{event_id}/guests` (Register Session & Consent)
-Registers guest session information and stores DPDP/GDPR face search consent.
+Registers guest session information and stores DPDP/GDPR face search consent. Required PIN check happens before anything is written.
 
-- **Auth**: Public
-- **Request Body**:
+- **Auth**: Public (PIN-gated when the event has one)
+- **Request Body** (`pin` is required only when the event has a PIN, otherwise ignored):
 ```json
 {
   "guestSessionId": "7f2a8901-4433-2211-9988-aabbccddeeff",
   "name": "Kavita Rao",
   "phone": "+919876543210",
-  "faceSearchConsent": true
+  "faceSearchConsent": true,
+  "pin": "4821"
 }
 ```
+- **Errors**: `403` wrong or missing PIN, `429` too many attempts, `404` unknown event.
 - **Response `200 OK`**:
 ```json
 {
@@ -313,10 +299,13 @@ Yaadein uses direct-to-cloud (Cloudflare R2 / S3) chunked multipart uploads so c
 > **R2 Bucket CORS**:
 > Cloudflare R2 bucket (`yaadein`) is configured with CORS allowing `PUT`, `GET`, `OPTIONS`, `HEAD`, `DELETE` from frontend domains.
 
+> **API CORS**: the API only answers browsers from the origins in `CORS_ORIGINS` (a JSON list, default `["http://localhost:3000"]`) and does not allow credentials; authentication is via the `Authorization` and guest headers. Set it to the deployed frontend origin(s) in production.
+
 ### `POST /media/presigned-urls` (or `/uploads/presign`)
 Requests presigned upload URLs for batch file uploads (chunk size 8MB).
 
-- **Auth**: Bearer Token (Host) OR `X-Guest-Session-ID` + `X-Event-ID` (Guest)
+- **Auth**: Bearer Token (Host/admin) OR `X-Guest-Session-ID` + `X-Event-ID` (a guest registered for the event). `403` otherwise.
+- **Event state**: uploads are only accepted while the event `status` is `active` and `uploadExpiresAt` has not passed. Otherwise `409 Conflict` (an unpaid `pending` event cannot be used for storage).
 - **Request Body**:
 ```json
 {
@@ -351,7 +340,12 @@ Requests presigned upload URLs for batch file uploads (chunk size 8MB).
 ### `POST /media/confirm-upload` (or `/media/confirm`)
 Confirms completed upload, registers database record in `media` table, and triggers background thumbnailing and face indexing.
 
-- **Auth**: Bearer Token OR Guest Headers
+- **Auth**: Bearer Token OR Guest Headers; same rules and `409` event-state checks as presign.
+- **Validation**:
+  - `r2ObjectKey` must start with `events/{eventId}/originals/`, otherwise `400`.
+  - The object must exist in storage (`head_object`): `400` if it does not, `502` if storage could not be reached. Nothing is created in either case.
+  - The row is committed first and the worker job is enqueued afterwards. If the queue is unreachable the row is removed and `503` is returned, so the client can retry with the same `idempotencyKey`.
+- **Processing**: the media is created with status `pending_verify` and has no `url`/`thumbnailUrl` until the worker (moderation, de-duplication, thumbnails) marks it `visible`. Only `visible` media appears in the gallery.
 - **Request Body**:
 ```json
 {
@@ -368,14 +362,14 @@ Confirms completed upload, registers database record in `media` table, and trigg
   "id": "med_1122334455-uuid",
   "eventId": "e3b0c442-98fc-11ee-b9d1-0242ac120002",
   "uploadedBy": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
-  "type": "photo",
-  "status": "ready",
-  "url": "https://cdn.yaadein.com/events/e3b0/originals/file_a1b2c3d4e5.jpg",
-  "thumbnailUrl": "https://cdn.yaadein.com/events/e3b0/thumbs/file_a1b2c3d4e5.webp",
+  "type": "image",
+  "status": "pending_verify",
+  "url": null,
+  "thumbnailUrl": null,
   "fileSizeBytes": 14500000,
   "mimeType": "image/jpeg",
-  "width": 4032,
-  "height": 3024,
+  "width": null,
+  "height": null,
   "durationSeconds": null,
   "albumIds": [],
   "createdAt": "2026-08-22T14:15:00.000Z"
@@ -413,12 +407,14 @@ Permanently erases a specific photo or video asset and all associated personal d
 ### `GET /events/{id_or_slug}/gallery`
 Fetches a cursor-paginated grid of visible media, associated albums, and total counts. Supports infinite scrolling.
 
-- **Auth**: Public
+- **Auth**: Host/admin (`Bearer <JWT>`) or a registered guest (`X-Guest-Session-ID` + `X-Event-ID`). `401` without credentials, `403` for a guest who is not registered for this event and for any other user.
 - **Query Parameters**:
   - `limit`: Integer (default: `30`, max `100`)
-  - `cursor`: UUID string of the last item for pagination offset
-  - `albumId`: Optional UUID to filter by album
-  - `search`: Optional string query
+  - `cursor`: Opaque string; pass the previous response's `nextCursor` unchanged. Keyset on `(createdAt, id)`, newest first, so pages never skip or repeat items even when many items share a timestamp or new uploads arrive. `400` if malformed.
+  - `albumId`: Optional UUID to filter by album (static or dynamic). `404` if the album is not in this event.
+  - `search`: Optional text (max 100 chars). Media has no text fields, so this matches **album names** (case-insensitive substring) and returns media in matching albums.
+- **Counts**: `totalCount` is the number of visible items matching the filters (ignoring the cursor). Each album's `mediaCount` is its visible-item count and each media's `albumIds` lists its static albums.
+- **URLs**: built from `MEDIA_BASE_URL` (a CDN/public bucket domain; defaults to `<R2_ENDPOINT_URL>/<R2_BUCKET_NAME>`). Processed photos return the WebP `thumbnailUrl` (400px) and a 1600px WebP preview as `url`; videos return a WebP poster as `thumbnailUrl` and the original as `url`. Use `GET /media/{eventId}/{mediaId}/download` for the original.
 - **Response `200 OK`**:
 ```json
 {
@@ -428,8 +424,8 @@ Fetches a cursor-paginated grid of visible media, associated albums, and total c
       "eventId": "e3b0c442-98fc-11ee-b9d1-0242ac120002",
       "type": "photo",
       "status": "ready",
-      "url": "https://cdn.yaadein.com/events/e3b0/originals/img1.jpg",
-      "thumbnailUrl": "https://cdn.yaadein.com/events/e3b0/thumbs/img1.webp",
+      "url": "https://cdn.yaadein.com/events/e3b0/previews/med_1122334455.webp",
+      "thumbnailUrl": "https://cdn.yaadein.com/events/e3b0/thumbnails/med_1122334455.webp",
       "fileSizeBytes": 3400000,
       "width": 1920,
       "height": 1080,
@@ -449,7 +445,7 @@ Fetches a cursor-paginated grid of visible media, associated albums, and total c
     }
   ],
   "totalCount": 156,
-  "nextCursor": "med_1122334455"
+  "nextCursor": "MjAyNi0wOC0yMlQxNDoxNTowMCswMDowMHxlM2IwYzQ0Mi05OGZj..."
 }
 ```
 
@@ -465,10 +461,15 @@ Yaadein's face recognition engine uses **OpenCV Zoo YuNet** (face detection) and
 ### `POST /events/{id_or_slug}/face-search`
 Uploads a selfie photo to detect the face, extract its 128-d embedding, and search the event gallery using pgvector cosine distance.
 
-- **Auth**: Public
+- **Auth**: Host/admin (`Bearer <JWT>`) or a registered guest (`X-Guest-Session-ID` + `X-Event-ID`).
 - **Request Format**: `multipart/form-data`
 - **Form Fields**:
-  - `image`: Binary file (`image/jpeg` or `image/png`)
+  - `image`: Binary file (`image/jpeg` or `image/png`, max 10 MB, else `413`)
+- **Behaviour**:
+  - `403` if face search is not enabled for the event.
+  - Rate limited per event and viewer (`FACE_SEARCH_RATE_LIMIT` per `FACE_SEARCH_RATE_WINDOW_SECONDS`, default 10 per minute), `429` when exceeded.
+  - Only returns **visible** media whose uploader's face consent is **not revoked**, whose embedding has not passed its purge date, and whose cosine distance is at most `FACE_MATCH_MAX_DISTANCE` (default `0.637`, from OpenCV's recommended SFace cosine similarity of 0.363). Closest first, at most 50.
+  - No close match returns an empty `mediaIds` list; it never falls back to arbitrary photos.
 - **Response `200 OK`**:
 ```json
 {
@@ -517,7 +518,7 @@ Returns all media items belonging to a specific album.
 ### `GET /media/{event_id}/{media_id}/download`
 Redirects directly to a short-lived presigned CDN download URL for the original high-resolution photo/video.
 
-- **Auth**: Public / Host
+- **Auth**: Host/admin (`Bearer <JWT>`) or a guest registered for this event (`X-Guest-Session-ID` + `X-Event-ID`). `403` otherwise.
 - **Response `307 Temporary Redirect`**: Redirect to R2 download URL.
 
 ### `POST /events/{event_id}/exports`

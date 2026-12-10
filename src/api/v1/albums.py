@@ -3,7 +3,12 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.deps import get_db, get_upload_identity, UploadIdentity
+from src.api.deps import (
+    get_db,
+    get_upload_identity,
+    UploadIdentity,
+    authorize_identity_for_event,
+)
 from src.models.event import Event
 from src.models.user import User
 from src.models.album import Album, AlbumMedia
@@ -108,11 +113,9 @@ async def list_albums(
         )
 
     # 2. Authorize
-    if identity.guest_session_id and identity.event_id != event_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to view albums for this event.",
-        )
+    await authorize_identity_for_event(
+        db, identity, event_id, event.host_id, "Not authorized to view albums for this event."
+    )
 
     albums_res = await db.execute(
         select(Album)
@@ -139,11 +142,9 @@ async def get_album_media(
         )
 
     # 2. Authorize
-    if identity.guest_session_id and identity.event_id != event_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to view albums for this event.",
-        )
+    await authorize_identity_for_event(
+        db, identity, event_id, event.host_id, "Not authorized to view albums for this event."
+    )
 
     # 3. Fetch Album
     album_res = await db.execute(

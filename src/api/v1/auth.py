@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,6 +9,7 @@ from src.models.event import Event
 from src.models.face import FaceConsent, FaceEmbedding
 from src.models.guest import Guest
 from src.schemas.user import GuestCreate, GuestResponse, GuestResponseData
+from src.services.guest_pin import check_event_pin
 
 router = APIRouter(tags=["guests"])
 
@@ -17,6 +18,7 @@ router = APIRouter(tags=["guests"])
 async def register_guest(
     event_id: uuid.UUID,
     guest_in: GuestCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> GuestResponse:
     # 1. Verify event exists
@@ -26,6 +28,13 @@ async def register_guest(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Event not found.",
+        )
+
+    # 1b. PIN gate: registering is what grants access to the gallery and uploads
+    if not await check_event_pin(request, event, guest_in.pin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid PIN. Please try again.",
         )
 
     # 2. Check if guest already exists for this event

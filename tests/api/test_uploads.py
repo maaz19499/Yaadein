@@ -42,7 +42,7 @@ async def test_presign_urls_host_success(client: TestClient, db_session: AsyncSe
                     "file_name": "dance_video.mp4",
                     "file_size_bytes": 25
                     * 1024
-                    * 1024,  # 25MB -> 3 parts (10MB, 10MB, 5MB)
+                    * 1024,  # 25MB -> 4 parts (8MB x3, 1MB)
                     "mime_type": "video/mp4",
                     "checksum": "sha256-67890",
                 },
@@ -88,9 +88,9 @@ async def test_presign_urls_host_success(client: TestClient, db_session: AsyncSe
             f for f in data["files"] if f["client_file_id"] == "temp-file-over-10"
         )
         assert video["r2_upload_id"] == "mock-upload-id-123"
-        assert video["chunk_size_bytes"] == 10 * 1024 * 1024
-        assert len(video["chunks"]) == 3
-        assert [c["part_number"] for c in video["chunks"]] == [1, 2, 3]
+        assert video["chunk_size_bytes"] == 8 * 1024 * 1024
+        assert len(video["chunks"]) == 4
+        assert [c["part_number"] for c in video["chunks"]] == [1, 2, 3, 4]
 
         # 3. Clean up event
         event_result = await db_session.execute(
