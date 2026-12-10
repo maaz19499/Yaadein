@@ -16,3 +16,5 @@ graphify-out/
 .ssh/
 models/weights/
 *.onnx
+*.py[cod]
+*.pyc

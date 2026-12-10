@@ -30,6 +30,15 @@ class Settings(BaseSettings):
     UPSTASH_REDIS_URL: str | None = None
     PROD_R2_ENDPOINT_URL: str | None = None
 
+    # Browser origins allowed to call the API (JSON list in the environment).
+    # Auth uses the Authorization header, so cookies/credentials are not needed.
+    CORS_ORIGINS: list[str] = ["http://localhost:3000"]
+
+    # Public base URL that serves objects in the bucket (CDN or public R2 domain).
+    # Falls back to "<R2_ENDPOINT_URL>/<R2_BUCKET_NAME>", which matches the thumbnail
+    # URLs the workers already store.
+    MEDIA_BASE_URL: str | None = None
+
     # Cloudflare R2 Storage credentials
     R2_BUCKET_NAME: str = "yaadein-bucket"
     R2_ACCESS_KEY_ID: str = "minioadmin"
@@ -45,6 +54,22 @@ class Settings(BaseSettings):
     )
     # Supabase JWKS URL (for asymmetric RS256 verification)
     SUPABASE_JWKS_URL: str | None = None
+
+    # Razorpay (payments). Orders/verification return 503 until these are set.
+    RAZORPAY_KEY_ID: str | None = None
+    RAZORPAY_KEY_SECRET: str | None = None
+    RAZORPAY_WEBHOOK_SECRET: str | None = None
+
+    # Guest PIN gate: wrong/any attempts per (event, client IP) per window.
+    # The counter resets on a correct PIN. Enforced via Redis (fails open if down).
+    GUEST_PIN_MAX_ATTEMPTS: int = 5
+    GUEST_PIN_WINDOW_SECONDS: int = 900
+
+    # Face search: SFace cosine distance = 1 - cosine similarity. OpenCV's recommended
+    # SFace cosine-similarity threshold is 0.363, i.e. a max distance of 0.637.
+    FACE_MATCH_MAX_DISTANCE: float = 0.637
+    FACE_SEARCH_RATE_LIMIT: int = 10
+    FACE_SEARCH_RATE_WINDOW_SECONDS: int = 60
 
     # AWS configuration (for Rekognition moderation)
     AWS_REGION: str = "us-east-1"

@@ -16,6 +16,8 @@ class GuestCreate(BaseSchema):
     name: str
     phone: str | None = None
     face_search_consent: bool
+    # Required when the event has a PIN; ignored otherwise.
+    pin: str | None = None
 
 
 class GuestResponseData(BaseSchema):

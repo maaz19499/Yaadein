@@ -8,6 +8,13 @@ from src.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Buckets already verified by this process, so the create call happens once, not per request.
+_ensured_buckets: set[str] = set()
+
+# Size of every multipart part except the last. The presign response advertises this
+# value and the client slices files with it, so both sides must use the same number.
+UPLOAD_CHUNK_SIZE_BYTES = 8 * 1024 * 1024
+
 
 class R2StorageService:
     def __init__(self) -> None:
@@ -22,6 +29,8 @@ class R2StorageService:
         self._ensure_bucket_exists()
 
     def _ensure_bucket_exists(self) -> None:
+        if self.bucket_name in _ensured_buckets:
+            return
         try:
             self.s3_client.create_bucket(Bucket=self.bucket_name)
         except ClientError as e:
@@ -29,6 +38,7 @@ class R2StorageService:
             error_code = e.response.get("Error", {}).get("Code")
             if error_code not in ("BucketAlreadyExists", "BucketAlreadyOwnedByYou"):
                 raise
+        _ensured_buckets.add(self.bucket_name)
 
     def generate_presigned_upload_url(
         self, object_key: str, expires_in: int = 3600
@@ -52,7 +62,10 @@ class R2StorageService:
         self, object_key: str, file_size: int, expires_in: int = 3600
     ) -> tuple[str, list[dict[str, Any]]]:
         """
-        Initiates a multipart upload and generates presigned URLs for each 10MB chunk.
+        Initiates a multipart upload and generates one presigned URL per chunk.
+
+        Parts are UPLOAD_CHUNK_SIZE_BYTES each (the last may be smaller); clients
+        must slice the file at exactly that size.
         """
         # 1. Initiate multipart upload
         response = self.s3_client.create_multipart_upload(
@@ -62,8 +75,7 @@ class R2StorageService:
         upload_id = response["UploadId"]
 
         # 2. Calculate chunk/part URLs
-        chunk_size = 10 * 1024 * 1024  # 10MB target chunk size
-        num_parts = math.ceil(file_size / chunk_size)
+        num_parts = math.ceil(file_size / UPLOAD_CHUNK_SIZE_BYTES)
 
         part_urls = []
         for part_number in range(1, num_parts + 1):

@@ -14,7 +14,8 @@ from src.models.face import FaceEmbedding, FaceCluster
 from src.models.album import AlbumMedia
 from src.schemas.media import MediaResponse, MediaConfirmRequest
 from src.schemas.upload import UploadPresignRequest, UploadPresignResponse
-from src.api.v1.uploads import generate_presigned_urls
+from src.api.v1.uploads import authorize_event_upload, generate_presigned_urls
+from src.services.media_urls import media_to_response
 from src.services.storage import R2StorageService
 
 logger = logging.getLogger(__name__)
@@ -46,35 +47,17 @@ async def confirm_media_upload(
     identity: UploadIdentity = Depends(get_upload_identity),
     db: AsyncSession = Depends(get_db),
 ) -> MediaResponse:
-    # 1. Authorize access to event
-    if identity.user_id:
-        event_res = await db.execute(select(Event).where(Event.id == payload.event_id))
-        event = event_res.scalar_one_or_none()
-        if not event:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Event not found.",
-            )
-        user_res = await db.execute(select(User).where(User.id == identity.user_id))
-        user = user_res.scalar_one_or_none()
-        if user and event.host_id != identity.user_id and user.role != "admin":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to upload to this event.",
-            )
-    elif identity.guest_session_id:
-        if payload.event_id != identity.event_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="X-Event-ID header does not match the event_id in payload.",
-            )
-    else:
+    await authorize_event_upload(db, identity, payload.event_id)
+
+    # 2. The object must live under this event's originals prefix, otherwise a client
+    #    could register (and later download or delete) another event's file.
+    if not payload.r2_object_key.startswith(f"events/{payload.event_id}/originals/"):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Unauthorized identity.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="r2ObjectKey does not belong to this event.",
         )
 
-    # 2. Idempotency Check: check if record already exists
+    # 3. Idempotency Check: check if record already exists
     existing_res = await db.execute(
         select(Media).where(
             Media.event_id == payload.event_id,
@@ -83,26 +66,9 @@ async def confirm_media_upload(
     )
     existing_media = existing_res.scalar_one_or_none()
     if existing_media:
-        return MediaResponse(
-            id=existing_media.id,
-            event_id=existing_media.event_id,
-            uploaded_by=existing_media.uploaded_by,
-            guest_session_id=existing_media.guest_session_id,
-            type=existing_media.type or "image",
-            status=existing_media.status or "ready",
-            url=f"https://cdn.yaadein.com/{existing_media.r2_object_key}" if existing_media.r2_object_key else None,
-            thumbnail_url=existing_media.thumbnail_url or (f"https://cdn.yaadein.com/{existing_media.r2_object_key}" if existing_media.r2_object_key else None),
-            r2_object_key=existing_media.r2_object_key,
-            file_size_bytes=existing_media.file_size_bytes or 0,
-            mime_type=existing_media.mime_type,
-            width=existing_media.width,
-            height=existing_media.height,
-            duration_seconds=existing_media.duration_seconds,
-            album_ids=[],
-            created_at=existing_media.created_at,
-        )
+        return media_to_response(existing_media)
 
-    # 3. Complete and verify upload in storage
+    # 4. Complete (multipart) and verify the upload in storage
     storage_service = R2StorageService()
     if payload.r2_upload_id:
         try:
@@ -110,19 +76,30 @@ async def confirm_media_upload(
                 payload.r2_object_key, payload.r2_upload_id
             )
         except ClientError:
-            pass
-
-    file_size_bytes = 0
-    mime_type = "image/jpeg"
-    checksum = ""
+            # May already be completed (e.g. a retry); head_object below decides.
+            logger.warning(
+                "complete_multipart_upload failed for %s", payload.r2_object_key,
+                exc_info=True,
+            )
 
     try:
         head_data = storage_service.head_object(payload.r2_object_key)
-        file_size_bytes = head_data.get("ContentLength", 0)
-        mime_type = head_data.get("ContentType", "image/jpeg")
-        checksum = head_data.get("ETag", "").strip('"')
-    except Exception:
-        pass
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file not found in storage. Upload it before confirming.",
+            )
+        logger.exception("head_object failed for %s", payload.r2_object_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not verify the upload. Please retry.",
+        )
+
+    file_size_bytes = head_data.get("ContentLength", 0)
+    mime_type = head_data.get("ContentType", "image/jpeg")
+    checksum = head_data.get("ETag", "").strip('"')
 
     _, ext = os.path.splitext(payload.r2_object_key)
     is_video = ext.lower() in (".mp4", ".mov", ".avi", ".mkv", ".webm")
@@ -132,7 +109,8 @@ async def confirm_media_upload(
     else:
         media_type = "video" if is_video else "image"
 
-    # 5. Create Database record
+    # 5. Create the record as pending: it only becomes visible once the worker has
+    #    moderated it, de-duplicated it and generated thumbnails.
     new_media = Media(
         event_id=payload.event_id,
         uploaded_by=identity.user_id,
@@ -140,52 +118,37 @@ async def confirm_media_upload(
         type=media_type,
         r2_object_key=payload.r2_object_key,
         idempotency_key=payload.idempotency_key,
-        status="visible",
+        status="pending_verify",
         file_size_bytes=file_size_bytes,
         mime_type=mime_type,
         checksum=checksum,
     )
     db.add(new_media)
-    await db.flush()
-
-    # 6. Dispatch processing task
-    if media_type == "video":
-        try:
-            from src.workers.tasks.media import process_video_upload
-
-            process_video_upload.delay(str(payload.event_id), str(new_media.id))
-        except Exception:
-            pass
-    elif media_type in ("image", "photo"):
-        try:
-            from src.workers.tasks.media import process_image_upload
-
-            process_image_upload.delay(str(payload.event_id), str(new_media.id))
-        except Exception:
-            pass
-
     await db.commit()
     await db.refresh(new_media)
 
-    return MediaResponse(
-        id=new_media.id,
-        event_id=new_media.event_id,
-        uploaded_by=new_media.uploaded_by,
-        guest_session_id=new_media.guest_session_id,
-        type=new_media.type or "image",
-        status=new_media.status or "ready",
-        url=f"https://cdn.yaadein.com/{new_media.r2_object_key}",
-        thumbnail_url=new_media.thumbnail_url or f"https://cdn.yaadein.com/{new_media.r2_object_key}",
-        r2_object_key=new_media.r2_object_key,
-        file_size_bytes=new_media.file_size_bytes or 0,
-        mime_type=new_media.mime_type,
-        width=new_media.width,
-        height=new_media.height,
-        duration_seconds=new_media.duration_seconds,
-        album_ids=[],
-        created_at=new_media.created_at,
-    )
+    # 6. Dispatch processing only after the commit so the worker can find the row.
+    #    If the broker is unreachable, remove the row so the client's retry (same
+    #    idempotency key) starts clean instead of leaving media stuck pending.
+    try:
+        if media_type == "video":
+            from src.workers.tasks.media import process_video_upload
 
+            process_video_upload.delay(str(payload.event_id), str(new_media.id))
+        else:
+            from src.workers.tasks.media import process_image_upload
+
+            process_image_upload.delay(str(payload.event_id), str(new_media.id))
+    except Exception:
+        logger.exception("Could not enqueue processing for media %s", new_media.id)
+        await db.delete(new_media)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Media processing is temporarily unavailable. Please retry.",
+        )
+
+    return media_to_response(new_media)
 
 @router.delete("/{media_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_media(

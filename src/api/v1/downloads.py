@@ -5,7 +5,12 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
 
-from src.api.deps import get_db, get_upload_identity, UploadIdentity
+from src.api.deps import (
+    get_db,
+    get_upload_identity,
+    UploadIdentity,
+    authorize_identity_for_event,
+)
 from src.config import settings
 from src.models.event import Event
 from src.models.media import Media, Export
@@ -35,18 +40,29 @@ class ExportStatusResponse(BaseModel):
 async def download_media(
     event_id: uuid.UUID,
     media_id: uuid.UUID,
+    redirect: bool = True,
     identity: UploadIdentity = Depends(get_upload_identity),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    # 1. Authorize identity (if guest, verify event matches header)
-    if identity.guest_session_id:
-        if identity.event_id != event_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to access downloads for this event.",
-            )
+    # 1. Fetch Event
+    event_res = await db.execute(select(Event).where(Event.id == event_id))
+    event = event_res.scalar_one_or_none()
+    if not event:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Event not found.",
+        )
 
-    # 2. Fetch Media
+    # 2. Authorize: host, admin, or a guest registered for this event
+    await authorize_identity_for_event(
+        db,
+        identity,
+        event_id,
+        event.host_id,
+        "Not authorized to access downloads for this event.",
+    )
+
+    # 3. Fetch Media
     media_res = await db.execute(
         select(Media).where(Media.event_id == event_id, Media.id == media_id)
     )
@@ -55,15 +71,6 @@ async def download_media(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Media not found.",
-        )
-
-    # 3. Fetch Event
-    event_res = await db.execute(select(Event).where(Event.id == event_id))
-    event = event_res.scalar_one_or_none()
-    if not event:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Event not found.",
         )
 
     # 4. Check limits based on plan
@@ -119,6 +126,11 @@ async def download_media(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to generate presigned download URL: {str(e)}",
         )
+
+    if not redirect:
+        # Lets API clients that must send auth headers fetch the signed URL
+        # themselves (a plain link cannot carry a Bearer token).
+        return JSONResponse(content={"downloadUrl": download_url})
 
     return RedirectResponse(
         url=download_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT

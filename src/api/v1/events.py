@@ -1,16 +1,35 @@
+import base64
 from datetime import datetime, timedelta, timezone
 import re
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, status
-from sqlalchemy import func, select
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.deps import get_current_user, get_db
-from src.models.album import Album
+from src.api.deps import (
+    Viewer,
+    authorize_event_viewer,
+    get_current_user,
+    get_db,
+    get_optional_user,
+    get_viewer,
+)
+from src.config import settings
+from src.core.plans import get_plan
+from src.models.album import Album, AlbumMedia
 from src.models.event import Event
 from src.models.guest import Guest
 from src.models.media import Media
-from src.models.face import FaceEmbedding
+from src.models.face import FaceConsent, FaceEmbedding
 from src.models.payment import Payment
 from src.models.user import User
 from src.schemas.album import AlbumResponse
@@ -25,10 +44,42 @@ from src.schemas.event import (
     EventUpdate,
     MediaCategoryStats,
 )
-from src.schemas.media import FaceSearchResponse, GalleryResponse, MediaResponse
+from src.schemas.media import FaceSearchResponse, GalleryResponse
+from src.services import rate_limit
+from src.services.albums import album_media_condition
 from src.services.face import FaceEmbeddingService
+from src.services.guest_pin import check_event_pin
+from src.services.media_urls import media_to_response
 
 router = APIRouter(tags=["events"])
+
+FACE_SEARCH_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+FACE_SEARCH_MAX_RESULTS = 50
+
+
+def _can_manage(event: Event, user: User | None) -> bool:
+    return user is not None and (user.id == event.host_id or user.role == "admin")
+
+
+async def _resolve_event(db: AsyncSession, id_or_slug: str) -> Event:
+    event: Event | None = None
+    try:
+        event_uuid = uuid.UUID(id_or_slug)
+        result = await db.execute(select(Event).where(Event.id == event_uuid))
+        event = result.scalar_one_or_none()
+    except ValueError:
+        pass
+
+    if not event:
+        result = await db.execute(select(Event).where(Event.slug == id_or_slug))
+        event = result.scalar_one_or_none()
+
+    if not event:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Event not found.",
+        )
+    return event
 
 
 def _slugify(text: str) -> str:
@@ -57,11 +108,46 @@ async def _get_event_counts(
     return photo_count, video_count, guest_count
 
 
+async def _get_counts_for_events(
+    db: AsyncSession, event_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, tuple[int, int, int]]:
+    """Photo, video and guest counts for many events in two grouped queries."""
+    if not event_ids:
+        return {}
+
+    media_rows = await db.execute(
+        select(Media.event_id, Media.type, func.count(Media.id))
+        .where(Media.event_id.in_(event_ids), Media.status == "visible")
+        .group_by(Media.event_id, Media.type)
+    )
+    photos: dict[uuid.UUID, int] = {}
+    videos: dict[uuid.UUID, int] = {}
+    for event_id, media_type, count in media_rows.all():
+        target = videos if media_type == "video" else photos
+        target[event_id] = target.get(event_id, 0) + count
+
+    guest_rows = await db.execute(
+        select(Guest.event_id, func.count(Guest.guest_session_id))
+        .where(Guest.event_id.in_(event_ids))
+        .group_by(Guest.event_id)
+    )
+    guests = {event_id: count for event_id, count in guest_rows.all()}
+
+    return {
+        event_id: (
+            photos.get(event_id, 0),
+            videos.get(event_id, 0),
+            guests.get(event_id, 0),
+        )
+        for event_id in event_ids
+    }
+
 def _build_event_response(
     event: Event,
     photo_count: int = 0,
     video_count: int = 0,
     guest_count: int = 0,
+    include_pin: bool = False,
 ) -> EventResponse:
     face_search = bool(event.face_search_enabled)
     return EventResponse(
@@ -86,7 +172,8 @@ def _build_event_response(
         enable_face_search=face_search,
         is_wedding=event.is_wedding,
         share_url=f"/e/{event.slug}",
-        guest_pin=event.guest_pin,
+        guest_pin=event.guest_pin if include_pin else None,
+        has_pin=bool(event.guest_pin),
         created_at=event.created_at,
     )
 
@@ -119,25 +206,17 @@ async def create_event(
         slug = f"{slug}-{uuid.uuid4().hex[:4]}"
 
     now = datetime.now(timezone.utc)
-    plan_tier = (event_in.plan or "starter").lower()
-    
-    # Expiry based on plan tier
-    if plan_tier in ("starter", "free"):
-        storage_days = 7
-        upload_days = 3
-        initial_status = "active"
-    elif plan_tier == "basic":
-        storage_days = 30
-        upload_days = 7
-        initial_status = "pending"
-    elif plan_tier == "premium":
-        storage_days = 90
-        upload_days = 14
-        initial_status = "pending"
-    else:  # elite / professional
-        storage_days = 365
-        upload_days = 30
-        initial_status = "pending"
+    try:
+        plan = get_plan(event_in.plan)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown plan '{event_in.plan}'.",
+        )
+    plan_tier = plan.code
+    storage_days = plan.storage_days
+    upload_days = plan.upload_days
+    initial_status = "active" if plan.is_free else "pending"
 
     face_search = (
         event_in.enable_face_search
@@ -183,7 +262,7 @@ async def create_event(
     await db.commit()
     await db.refresh(event)
 
-    return _build_event_response(event, 0, 0, 0)
+    return _build_event_response(event, 0, 0, 0, include_pin=True)
 
 
 @router.get("", response_model=list[EventResponse])
@@ -207,12 +286,11 @@ async def list_events(
     )
     events = list(result.scalars().all())
 
-    responses = []
-    for event in events:
-        p_count, v_count, g_count = await _get_event_counts(db, event.id)
-        responses.append(_build_event_response(event, p_count, v_count, g_count))
-
-    return responses
+    counts = await _get_counts_for_events(db, [e.id for e in events])
+    return [
+        _build_event_response(e, *counts.get(e.id, (0, 0, 0)), include_pin=True)
+        for e in events
+    ]
 
 
 @router.get("/slug/{slug}", response_model=EventPublicResponse)
@@ -242,12 +320,14 @@ async def get_event_by_slug(
         enable_face_search=face_search,
         is_wedding=event.is_wedding,
         share_url=f"/e/{event.slug}",
+        has_pin=bool(event.guest_pin),
     )
 
 
 @router.get("/{id_or_slug}", response_model=EventResponse)
 async def get_event(
     id_or_slug: str,
+    current_user: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> EventResponse:
     event: Event | None = None
@@ -269,7 +349,9 @@ async def get_event(
         )
 
     p_count, v_count, g_count = await _get_event_counts(db, event.id)
-    return _build_event_response(event, p_count, v_count, g_count)
+    return _build_event_response(
+        event, p_count, v_count, g_count, include_pin=_can_manage(event, current_user)
+    )
 
 
 def format_bytes(size_bytes: int) -> str:
@@ -406,10 +488,24 @@ async def update_event(
         event.city = event_in.city
     if event_in.cover_photo_url is not None:
         event.cover_photo_url = event_in.cover_photo_url
-    if event_in.status is not None:
-        event.status = event_in.status
-    if event_in.plan is not None:
-        event.plan = event_in.plan
+    # status and plan control billing; only an admin may set them directly.
+    # Hosts activate events by paying (POST /payments/verify).
+    if event_in.status is not None or event_in.plan is not None:
+        if current_user.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only an admin can change an event's status or plan.",
+            )
+        if event_in.status is not None:
+            event.status = event_in.status
+        if event_in.plan is not None:
+            try:
+                event.plan = get_plan(event_in.plan).code
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unknown plan '{event_in.plan}'.",
+                )
     if event_in.guest_pin is not None:
         event.guest_pin = event_in.guest_pin
 
@@ -435,7 +531,7 @@ async def update_event(
     await db.refresh(event)
 
     p_count, v_count, g_count = await _get_event_counts(db, event.id)
-    return _build_event_response(event, p_count, v_count, g_count)
+    return _build_event_response(event, p_count, v_count, g_count, include_pin=True)
 
 
 @router.get("/{event_id}/qr", response_model=EventQRResponse)
@@ -468,6 +564,7 @@ async def get_event_qr(
 async def authenticate_guest(
     event_id: uuid.UUID,
     payload: EventPinAuthRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> EventPinAuthResponse:
     result = await db.execute(select(Event).where(Event.id == event_id))
@@ -478,152 +575,229 @@ async def authenticate_guest(
             detail="Event not found.",
         )
 
-    # If event has no PIN configured or PIN matches
-    if not event.guest_pin or event.guest_pin.strip() == payload.pin.strip():
-        return EventPinAuthResponse(success=True, message="Authenticated successfully")
+    # Pre-check only: access is granted by registering (POST /{event_id}/guests).
+    if not await check_event_pin(request, event, payload.pin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid PIN. Please try again.",
+        )
+    return EventPinAuthResponse(success=True, message="Authenticated successfully")
 
-    return EventPinAuthResponse(success=False, message="Invalid PIN. Please try again.")
+
+def _encode_cursor(media: Media) -> str:
+    raw = f"{media.created_at.isoformat()}|{media.id}"
+    return base64.urlsafe_b64encode(raw.encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode()).decode()
+        created_at, media_id = raw.split("|")
+        return datetime.fromisoformat(created_at), uuid.UUID(media_id)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid cursor.",
+        )
 
 
 @router.get("/{id_or_slug}/gallery", response_model=GalleryResponse)
 async def get_gallery(
     id_or_slug: str,
-    album_id: str | None = Query(None),
+    album_id: uuid.UUID | None = Query(None, alias="albumId"),
     cursor: str | None = Query(None),
-    search: str | None = Query(None),
+    search: str | None = Query(None, max_length=100),
     limit: int = Query(30, ge=1, le=100),
+    viewer: Viewer = Depends(get_viewer),
     db: AsyncSession = Depends(get_db),
 ) -> GalleryResponse:
-    # Resolve Event
-    event: Event | None = None
-    try:
-        event_uuid = uuid.UUID(id_or_slug)
-        result = await db.execute(select(Event).where(Event.id == event_uuid))
-        event = result.scalar_one_or_none()
-    except ValueError:
-        pass
+    event = await _resolve_event(db, id_or_slug)
+    await authorize_event_viewer(db, event.id, event.host_id, viewer)
 
-    if not event:
-        result = await db.execute(select(Event).where(Event.slug == id_or_slug))
-        event = result.scalar_one_or_none()
+    filters = [Media.event_id == event.id, Media.status == "visible"]
 
-    if not event:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Event not found.",
+    if album_id is not None:
+        album = (
+            await db.execute(
+                select(Album).where(Album.event_id == event.id, Album.id == album_id)
+            )
+        ).scalar_one_or_none()
+        if not album:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Album not found.",
+            )
+        try:
+            filters.append(album_media_condition(album))
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid face cluster UUID formats in dynamic filters.",
+            )
+
+    # Media has no text fields, so a search term matches album names.
+    term = (search or "").strip()
+    if term:
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        filters.append(
+            Media.id.in_(
+                select(AlbumMedia.media_id)
+                .join(
+                    Album,
+                    and_(
+                        Album.event_id == AlbumMedia.event_id,
+                        Album.id == AlbumMedia.album_id,
+                    ),
+                )
+                .where(
+                    AlbumMedia.event_id == event.id,
+                    Album.name.ilike(f"%{escaped}%", escape="\\"),
+                )
+            )
         )
 
-    # Base query for visible media
-    media_query = (
-        select(Media)
-        .where(Media.event_id == event.id, Media.status == "visible")
-        .order_by(Media.created_at.desc())
-    )
+    total_count = (
+        await db.execute(select(func.count()).select_from(Media).where(*filters))
+    ).scalar() or 0
 
+    page_filters = list(filters)
     if cursor:
-        try:
-            cursor_uuid = uuid.UUID(cursor)
-            cursor_res = await db.execute(
-                select(Media.created_at).where(Media.id == cursor_uuid)
+        cursor_time, cursor_id = _decode_cursor(cursor)
+        page_filters.append(
+            or_(
+                Media.created_at < cursor_time,
+                and_(Media.created_at == cursor_time, Media.id < cursor_id),
             )
-            cursor_time = cursor_res.scalar_one_or_none()
-            if cursor_time:
-                media_query = media_query.where(Media.created_at < cursor_time)
-        except ValueError:
-            pass
+        )
 
-    media_query = media_query.limit(limit + 1)
-    res = await db.execute(media_query)
+    res = await db.execute(
+        select(Media)
+        .where(*page_filters)
+        .order_by(Media.created_at.desc(), Media.id.desc())
+        .limit(limit + 1)
+    )
     media_items = list(res.scalars().all())
 
     next_cursor = None
     if len(media_items) > limit:
-        next_cursor = str(media_items[limit - 1].id)
         media_items = media_items[:limit]
+        next_cursor = _encode_cursor(media_items[-1])
 
-    # Fetch albums
+    album_ids_by_media: dict[uuid.UUID, list[uuid.UUID]] = {}
+    if media_items:
+        links = await db.execute(
+            select(AlbumMedia.media_id, AlbumMedia.album_id).where(
+                AlbumMedia.event_id == event.id,
+                AlbumMedia.media_id.in_([m.id for m in media_items]),
+            )
+        )
+        for media_id, linked_album_id in links.all():
+            album_ids_by_media.setdefault(media_id, []).append(linked_album_id)
+
     albums_res = await db.execute(
         select(Album).where(Album.event_id == event.id).order_by(Album.created_at.desc())
     )
     albums = list(albums_res.scalars().all())
 
-    # Count total media
-    total_res = await db.execute(
-        select(func.count(Media.id)).where(
-            Media.event_id == event.id, Media.status == "visible"
-        )
-    )
-    total_count = total_res.scalar() or 0
-
-    media_responses = [
-        MediaResponse(
-            id=m.id,
-            event_id=m.event_id,
-            uploaded_by=m.uploaded_by,
-            guest_session_id=m.guest_session_id,
-            type=m.type or "image",
-            status=m.status or "ready",
-            url=f"https://cdn.yaadein.com/{m.r2_object_key}" if m.r2_object_key else None,
-            thumbnail_url=m.thumbnail_url or (f"https://cdn.yaadein.com/{m.r2_object_key}" if m.r2_object_key else None),
-            r2_object_key=m.r2_object_key,
-            file_size_bytes=m.file_size_bytes or 0,
-            mime_type=m.mime_type,
-            width=m.width,
-            height=m.height,
-            duration_seconds=m.duration_seconds,
-            album_ids=[],
-            created_at=m.created_at,
-        )
-        for m in media_items
-    ]
-
-    album_responses = [
-        AlbumResponse(
-            id=a.id,
-            event_id=a.event_id,
-            name=a.name,
-            type=a.type,
-            emoji="📁",
-            media_count=0,
-            dynamic_filters=a.dynamic_filters,
-            created_at=a.created_at,
-        )
-        for a in albums
-    ]
-
     return GalleryResponse(
-        media=media_responses,
-        albums=album_responses,
+        media=[
+            media_to_response(m, album_ids_by_media.get(m.id, ())) for m in media_items
+        ],
+        albums=await _album_responses(db, event.id, albums),
         total_count=total_count,
         next_cursor=next_cursor,
     )
 
 
+async def _album_responses(
+    db: AsyncSession, event_id: uuid.UUID, albums: list[Album]
+) -> list[AlbumResponse]:
+    """Album cards with their visible-media counts (one grouped query for static albums)."""
+    static_counts: dict[uuid.UUID, int] = {}
+    if any(a.type != "dynamic" for a in albums):
+        rows = await db.execute(
+            select(AlbumMedia.album_id, func.count())
+            .join(
+                Media,
+                and_(
+                    Media.event_id == AlbumMedia.event_id,
+                    Media.id == AlbumMedia.media_id,
+                ),
+            )
+            .where(AlbumMedia.event_id == event_id, Media.status == "visible")
+            .group_by(AlbumMedia.album_id)
+        )
+        static_counts = {album_id: count for album_id, count in rows.all()}
+
+    responses = []
+    for a in albums:
+        if a.type == "dynamic":
+            try:
+                condition = album_media_condition(a)
+            except ValueError:
+                count = 0
+            else:
+                count = (
+                    await db.execute(
+                        select(func.count())
+                        .select_from(Media)
+                        .where(
+                            Media.event_id == event_id,
+                            Media.status == "visible",
+                            condition,
+                        )
+                    )
+                ).scalar() or 0
+        else:
+            count = static_counts.get(a.id, 0)
+        responses.append(
+            AlbumResponse(
+                id=a.id,
+                event_id=a.event_id,
+                name=a.name,
+                type=a.type or "static",
+                emoji="📁",
+                media_count=count,
+                dynamic_filters=a.dynamic_filters,
+                created_at=a.created_at,
+            )
+        )
+    return responses
+
 @router.post("/{id_or_slug}/face-search", response_model=FaceSearchResponse)
 async def face_search(
     id_or_slug: str,
     image: UploadFile = File(...),
+    viewer: Viewer = Depends(get_viewer),
     db: AsyncSession = Depends(get_db),
 ) -> FaceSearchResponse:
-    event: Event | None = None
-    try:
-        event_uuid = uuid.UUID(id_or_slug)
-        result = await db.execute(select(Event).where(Event.id == event_uuid))
-        event = result.scalar_one_or_none()
-    except ValueError:
-        pass
+    event = await _resolve_event(db, id_or_slug)
+    access = await authorize_event_viewer(db, event.id, event.host_id, viewer)
 
-    if not event:
-        result = await db.execute(select(Event).where(Event.slug == id_or_slug))
-        event = result.scalar_one_or_none()
-
-    if not event:
+    if not event.face_search_enabled:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Event not found.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Face search is not enabled for this event.",
         )
 
-    image_bytes = await image.read()
+    # Embedding extraction is CPU-heavy, so limit attempts before doing any work.
+    attempts = await rate_limit.hit(
+        f"face_search:{event.id}:{access.key}",
+        settings.FACE_SEARCH_RATE_WINDOW_SECONDS,
+    )
+    if attempts is not None and attempts > settings.FACE_SEARCH_RATE_LIMIT:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many face searches. Please try again shortly.",
+            headers={"Retry-After": str(settings.FACE_SEARCH_RATE_WINDOW_SECONDS)},
+        )
+
+    image_bytes = await image.read(FACE_SEARCH_MAX_IMAGE_BYTES + 1)
+    if len(image_bytes) > FACE_SEARCH_MAX_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Image is too large (max 10 MB).",
+        )
     if not image_bytes:
         return FaceSearchResponse(media_ids=[])
 
@@ -632,26 +806,30 @@ async def face_search(
     if not embeddings:
         return FaceSearchResponse(media_ids=[])
 
-    # Search for matching media with pgvector or embeddings
-    search_embedding = embeddings[0]
-    matched_media_ids: list[uuid.UUID] = []
-
-    try:
-        # Cosine distance search with pgvector (<=> operator)
-        result = await db.execute(
-            select(FaceEmbedding.media_id)
-            .where(FaceEmbedding.event_id == event.id)
-            .order_by(FaceEmbedding.embedding.cosine_distance(search_embedding))
-            .limit(50)
+    # Only close matches, from visible media whose uploader's consent is still
+    # active and whose embedding has not passed its purge date. No match means an
+    # empty result: never fall back to returning arbitrary photos.
+    distance = FaceEmbedding.embedding.cosine_distance(embeddings[0])
+    result = await db.execute(
+        select(FaceEmbedding.media_id)
+        .join(FaceConsent, FaceConsent.id == FaceEmbedding.uploader_consent_id)
+        .join(
+            Media,
+            and_(
+                Media.event_id == FaceEmbedding.event_id,
+                Media.id == FaceEmbedding.media_id,
+            ),
         )
-        matched_media_ids = [row[0] for row in result.fetchall()]
-    except Exception:
-        # Fallback query for visible media
-        fallback_res = await db.execute(
-            select(Media.id)
-            .where(Media.event_id == event.id, Media.status == "visible")
-            .limit(20)
+        .where(
+            FaceEmbedding.event_id == event.id,
+            Media.status == "visible",
+            FaceConsent.consent_revoked_at.is_(None),
+            FaceEmbedding.purge_at > datetime.now(timezone.utc),
+            distance <= settings.FACE_MATCH_MAX_DISTANCE,
         )
-        matched_media_ids = [row[0] for row in fallback_res.fetchall()]
-
-    return FaceSearchResponse(media_ids=matched_media_ids)
+        .order_by(distance)
+        .limit(FACE_SEARCH_MAX_RESULTS * 4)
+    )
+    # A media item can hold several matching faces; keep the closest per item.
+    matched_media_ids = list(dict.fromkeys(row[0] for row in result.all()))
+    return FaceSearchResponse(media_ids=matched_media_ids[:FACE_SEARCH_MAX_RESULTS])

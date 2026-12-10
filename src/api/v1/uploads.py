@@ -1,11 +1,17 @@
 import hashlib
+from datetime import datetime, timezone
 import os
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.deps import get_db, get_upload_identity, UploadIdentity
+from src.api.deps import (
+    get_db,
+    get_upload_identity,
+    UploadIdentity,
+    authorize_identity_for_event,
+)
 from src.models.event import Event
 from src.schemas.upload import (
     UploadPresignRequest,
@@ -13,9 +19,43 @@ from src.schemas.upload import (
     PresignFileResponse,
     PresignedChunk,
 )
-from src.services.storage import R2StorageService
+from src.services.storage import UPLOAD_CHUNK_SIZE_BYTES, R2StorageService
 
 router = APIRouter(tags=["uploads"])
+
+
+async def authorize_event_upload(
+    db: AsyncSession, identity: UploadIdentity, event_id: uuid.UUID
+) -> Event:
+    """Allow the event's host, an admin, or a registered guest to upload.
+
+    Uploads are only accepted while the event is active and its upload window is
+    open (409 otherwise), so unpaid events cannot be used for storage.
+    """
+    event = (
+        await db.execute(select(Event).where(Event.id == event_id))
+    ).scalar_one_or_none()
+    if not event:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Event not found.",
+        )
+
+    await authorize_identity_for_event(
+        db, identity, event_id, event.host_id, "Not authorized to upload to this event."
+    )
+
+    if event.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This event is not active. Uploads are available once it is activated.",
+        )
+    if event.upload_expires_at and event.upload_expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The upload window for this event has closed.",
+        )
+    return event
 
 
 @router.post("/presign", response_model=UploadPresignResponse)
@@ -25,35 +65,7 @@ async def generate_presigned_urls(
     identity: UploadIdentity = Depends(get_upload_identity),
     db: AsyncSession = Depends(get_db),
 ) -> UploadPresignResponse:
-    # 1. Authorize access to event
-    if identity.user_id:
-        event_res = await db.execute(select(Event).where(Event.id == payload.event_id))
-        event = event_res.scalar_one_or_none()
-        if not event:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Event not found.",
-            )
-        from src.models.user import User
-
-        user_res = await db.execute(select(User).where(User.id == identity.user_id))
-        user = user_res.scalar_one_or_none()
-        if user and event.host_id != identity.user_id and user.role != "admin":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to upload to this event.",
-            )
-    elif identity.guest_session_id:
-        if payload.event_id != identity.event_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="X-Event-ID header does not match the event_id in payload.",
-            )
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Unauthorized identity.",
-        )
+    await authorize_event_upload(db, identity, payload.event_id)
 
     storage_service = R2StorageService()
     files_response = []
@@ -72,7 +84,7 @@ async def generate_presigned_urls(
         unique_str = f"{payload.event_id}-{client_id}-{identity.guest_session_id or identity.user_id}"
         idempotency_key = f"idem-{hashlib.md5(unique_str.encode()).hexdigest()}"
 
-        chunk_size_limit = 8 * 1024 * 1024  # 8MB chunk size to match frontend
+        chunk_size_limit = UPLOAD_CHUNK_SIZE_BYTES
 
         if file_size > chunk_size_limit:
             # Multipart upload presigning

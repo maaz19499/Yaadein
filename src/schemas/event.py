@@ -12,6 +12,9 @@ class BaseSchema(BaseModel):
     )
 
 
+GUEST_PIN_PATTERN = r"^\d{4}$"
+
+
 class EventCreate(BaseSchema):
     name: str | None = None
     type: str | None = None
@@ -19,7 +22,7 @@ class EventCreate(BaseSchema):
     city: str | None = None
     cover_photo_url: str | None = None
     plan: str = "starter"
-    guest_pin: str | None = Field(default=None, max_length=4)
+    guest_pin: str | None = Field(default=None, pattern=GUEST_PIN_PATTERN)
     enable_face_search: bool = False
     slug: str | None = None
     face_search_enabled: bool | None = None
@@ -34,7 +37,7 @@ class EventUpdate(BaseSchema):
     cover_photo_url: str | None = None
     status: str | None = None
     plan: str | None = None
-    guest_pin: str | None = None
+    guest_pin: str | None = Field(default=None, pattern=GUEST_PIN_PATTERN)
     enable_face_search: bool | None = None
     face_search_enabled: bool | None = None
     is_wedding: bool | None = None
@@ -63,7 +66,9 @@ class EventResponse(BaseSchema):
     enable_face_search: bool = False
     is_wedding: bool = False
     share_url: str | None = None
+    # Only populated for the event's host or an admin.
     guest_pin: str | None = None
+    has_pin: bool = False
     created_at: datetime
 
 
@@ -81,6 +86,7 @@ class EventPublicResponse(BaseSchema):
     enable_face_search: bool = False
     is_wedding: bool = False
     share_url: str | None = None
+    has_pin: bool = False
 
 
 class EventPinAuthRequest(BaseSchema):
