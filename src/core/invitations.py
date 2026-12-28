@@ -84,7 +84,7 @@ DEFAULT_LANGUAGE = "en"
 # Must match the template ids registered in the UI (registry/metadata.ts).
 ALLOWED_TEMPLATE_IDS: frozenset[str] = frozenset(
     {
-        # Wedding
+        # Wedding — Cinematic Story + Cultural/Religious Illustrated + Romance Editions
         "wedding-mediterranean-balcony",
         "wedding-azure-sea-vows",
         "wedding-lavender-tulle",
@@ -92,6 +92,19 @@ ALLOWED_TEMPLATE_IDS: frozenset[str] = frozenset(
         "wedding-bordeaux-lace",
         "wedding-white-feathers",
         "wedding-crimson-key-door",
+        "wedding-indian-palace-fireworks",
+        "wedding-lotus-palace",
+        "wedding-gold-arch-nikah",
+        "wedding-arabian-sunset-veil",
+        "wedding-laylat-al-omr",
+        "wedding-mother-of-pearl",
+        "wedding-crimson-curtain",
+        "wedding-starlight-butterfly",
+        "wedding-fairytale-lavender-waltz",
+        "wedding-velvet-cloud",
+        "wedding-burning-heart-gala",
+        "wedding-gold-tray-love",
+        "wedding-carmin-vows",
         "wedding-muslim-nikah",
         "wedding-marwari-mehendi",
         "wedding-hindu-phere",
@@ -103,7 +116,12 @@ ALLOWED_TEMPLATE_IDS: frozenset[str] = frozenset(
         "wedding-udaipur-palace",
         "wedding-vogue-noir",
         "wedding-amalfi-botanical",
-        # Birthday
+        # Birthday — Cinematic Opening Video Editions + Kids Illustrated + Milestone Editions
+        "birthday-soiree-palazzo",
+        "birthday-blue-velvet-box",
+        "birthday-lace-envelope",
+        "birthday-princess-ballgown",
+        "birthday-swan-lake-soiree",
         "birthday-princess-castle",
         "birthday-superhero-comic",
         "birthday-space-galaxy",
