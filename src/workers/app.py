@@ -14,7 +14,11 @@ celery_app = Celery(
     "yaadein_workers",
     broker=redis_url,
     backend=redis_url,
-    include=["src.workers.tasks.media", "src.workers.tasks.face"],
+    include=[
+        "src.workers.tasks.media",
+        "src.workers.tasks.face",
+        "src.workers.tasks.invitations",
+    ],
 )
 
 if redis_url.startswith("rediss://"):
@@ -36,5 +40,9 @@ celery_app.conf.beat_schedule = {
     "daily-face-clustering": {
         "task": "src.workers.tasks.face.cluster_faces_job",
         "schedule": crontab(hour=0, minute=0),
-    }
+    },
+    "daily-delete-expired-invitations": {
+        "task": "src.workers.tasks.invitations.delete_expired_invitations",
+        "schedule": crontab(hour=2, minute=30),
+    },
 }

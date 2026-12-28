@@ -39,6 +39,7 @@ class PaymentResponse(BaseSchema):
     id: uuid.UUID
     user_id: uuid.UUID | None = None
     event_id: uuid.UUID | None = None
+    invitation_id: uuid.UUID | None = None
     plan: str | None = None
     # Rupees (the payments.amount column); Razorpay amounts are paise.
     amount: Decimal | float | None = None
@@ -48,3 +49,4 @@ class PaymentResponse(BaseSchema):
     add_on_ids: list[str] | None = None
     created_at: datetime
     event_status: str | None = None
+    invitation_status: str | None = None

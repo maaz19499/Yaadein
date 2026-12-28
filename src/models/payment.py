@@ -17,6 +17,11 @@ class Payment(Base):
     event_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("events.id", ondelete="SET NULL"), nullable=True
     )
+    # Set for invitation purchases. Kept (as NULL) when the invitation is deleted,
+    # so the payment record survives for accounting.
+    invitation_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("invitations.id", ondelete="SET NULL"), nullable=True
+    )
     plan: Mapped[str | None] = mapped_column(String, nullable=True)
     amount: Mapped[Decimal | None] = mapped_column(Numeric, nullable=True)
     status: Mapped[str | None] = mapped_column(

@@ -70,6 +70,14 @@ class Settings(BaseSettings):
     FACE_MATCH_MAX_DISTANCE: float = 0.637
     FACE_SEARCH_RATE_LIMIT: int = 10
     FACE_SEARCH_RATE_WINDOW_SECONDS: int = 60
+    # Live slug-availability checks in the invitation editor (per user).
+    SLUG_CHECK_RATE_LIMIT: int = 30
+    SLUG_CHECK_RATE_WINDOW_SECONDS: int = 60
+    # Invitation photo uploads: each one is decoded and sent to Rekognition, so they
+    # are limited per user. Unpaid drafts can upload too, hence the total cap.
+    INVITATION_UPLOAD_RATE_LIMIT: int = 20
+    INVITATION_UPLOAD_RATE_WINDOW_SECONDS: int = 600
+    INVITATION_ASSETS_PER_USER_LIMIT: int = 60
 
     # AWS configuration (for Rekognition moderation)
     AWS_REGION: str = "us-east-1"

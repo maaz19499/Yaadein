@@ -5,6 +5,8 @@ from src.models.guest import Guest
 from src.models.media import Media, Export
 from src.models.face import FaceConsent, FaceCluster, FaceEmbedding
 from src.models.album import Album, AlbumMedia
+from src.models.invitation import Invitation
+from src.models.invitation_asset import InvitationAsset
 from src.models.payment import Payment
 
 __all__ = [
@@ -22,5 +24,7 @@ __all__ = [
     "FaceEmbedding",
     "Album",
     "AlbumMedia",
+    "Invitation",
+    "InvitationAsset",
     "Payment",
 ]

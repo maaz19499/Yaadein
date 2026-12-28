@@ -6,6 +6,7 @@ from src.api.v1.albums import router as albums_router
 from src.api.v1.downloads import router as downloads_router
 from src.api.v1.profile import router as profile_router
 from src.api.v1.payments import router as payments_router
+from src.api.v1.invitations import router as invitations_router
 
 __all__ = [
     "events_router",
@@ -16,4 +17,5 @@ __all__ = [
     "downloads_router",
     "profile_router",
     "payments_router",
+    "invitations_router",
 ]

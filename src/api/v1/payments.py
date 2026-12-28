@@ -11,8 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import get_current_user, get_db
 from src.config import settings
+from src.core.invitations import compute_expires_at, event_date_error
 from src.core.plans import get_addons, get_plan
 from src.models.event import Event
+from src.models.invitation import Invitation
 from src.models.payment import Payment
 from src.models.user import User
 from src.schemas.payment import (
@@ -28,11 +30,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["payments"])
 
 
-def _to_response(payment: Payment, event_status: str | None) -> PaymentResponse:
+def _to_response(
+    payment: Payment,
+    event_status: str | None,
+    invitation_status: str | None = None,
+) -> PaymentResponse:
     return PaymentResponse(
         id=payment.id,
         user_id=payment.user_id,
         event_id=payment.event_id,
+        invitation_id=payment.invitation_id,
         plan=payment.plan,
         amount=payment.amount,
         status=payment.status,
@@ -41,6 +48,7 @@ def _to_response(payment: Payment, event_status: str | None) -> PaymentResponse:
         add_on_ids=payment.add_on_ids,
         created_at=payment.created_at,
         event_status=event_status,
+        invitation_status=invitation_status,
     )
 
 
@@ -52,11 +60,43 @@ def _ensure_host_or_admin(event: Event, user: User, action: str) -> None:
         )
 
 
-async def _activate_event_for_payment(
-    db: AsyncSession, payment: Payment, razorpay_payment_id: str
-) -> Event | None:
-    """Mark a payment successful and activate its event. Idempotent.
+def publish_invitation(invitation: Invitation, now: datetime) -> bool:
+    """Publish a paid invitation. Returns False if it cannot be published.
 
+    The money is already taken when this runs, so a failure here must not undo the
+    payment. The invitation stays as it was and the problem is logged for a human.
+    """
+    if invitation.status == "published":
+        return True
+    if invitation.status == "unpublished":
+        logger.error("Paid invitation %s was taken down; not publishing", invitation.id)
+        return False
+    if not invitation.slug:
+        # The hold lapsed and someone else took the name while the buyer was paying.
+        logger.error("Paid invitation %s has lost its name", invitation.id)
+        return False
+    if invitation.event_date is None:
+        logger.error("Paid invitation %s has no event date", invitation.id)
+        return False
+    date_problem = event_date_error(invitation.event_date, now)
+    if date_problem:
+        logger.error(
+            "Paid invitation %s cannot be published: %s", invitation.id, date_problem
+        )
+        return False
+
+    invitation.status = "published"
+    invitation.published_at = now
+    invitation.expires_at = compute_expires_at(invitation.event_date)
+    return True
+
+
+async def _activate_payment(
+    db: AsyncSession, payment: Payment, razorpay_payment_id: str
+) -> tuple[Event | None, Invitation | None]:
+    """Mark a payment successful and activate what it paid for. Idempotent.
+
+    A payment is for an event (``event_id``) or an invitation (``invitation_id``).
     The caller must hold a row lock on `payment` (SELECT ... FOR UPDATE) so that
     the checkout verify call and the webhook cannot both apply the add-ons.
     """
@@ -65,16 +105,27 @@ async def _activate_event_for_payment(
         event = (
             await db.execute(select(Event).where(Event.id == payment.event_id))
         ).scalar_one_or_none()
+    invitation: Invitation | None = None
+    if payment.invitation_id:
+        invitation = (
+            await db.execute(
+                select(Invitation).where(Invitation.id == payment.invitation_id)
+            )
+        ).scalar_one_or_none()
 
     if payment.status == "success":
-        return event
+        return event, invitation
 
     payment.status = "success"
     payment.razorpay_payment_id = razorpay_payment_id
+    now = datetime.now(timezone.utc)
+
+    if invitation:
+        if publish_invitation(invitation, now):
+            db.add(invitation)
 
     if event:
         # The paid window starts at payment time, not at event creation.
-        now = datetime.now(timezone.utc)
         plan = get_plan(payment.plan or event.plan)
         extra_days = sum(
             a.extra_upload_days for a in get_addons(payment.add_on_ids or [])
@@ -85,7 +136,7 @@ async def _activate_event_for_payment(
         db.add(event)
 
     db.add(payment)
-    return event
+    return event, invitation
 
 
 @router.get("/events/{event_id}", response_model=PaymentResponse)
@@ -261,12 +312,16 @@ async def verify_payment(
             detail="Invalid payment signature.",
         )
 
-    event = await _activate_event_for_payment(
+    event, invitation = await _activate_payment(
         db, payment, payload.razorpay_payment_id
     )
     await db.commit()
     await db.refresh(payment)
-    return _to_response(payment, event.status if event else None)
+    return _to_response(
+        payment,
+        event.status if event else None,
+        invitation.status if invitation else None,
+    )
 
 
 @router.post("/webhook")
@@ -301,7 +356,7 @@ async def razorpay_webhook(
         event_name = str(event_payload["event"])
         order_id = str(entity["order_id"])
         razorpay_payment_id = str(entity["id"])
-    except (ValueError, KeyError, TypeError):
+    except ValueError, KeyError, TypeError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Malformed webhook payload.",
@@ -321,7 +376,7 @@ async def razorpay_webhook(
 
     if event_name == "payment.captured":
         if payment.status != "refunded":
-            await _activate_event_for_payment(db, payment, razorpay_payment_id)
+            await _activate_payment(db, payment, razorpay_payment_id)
     elif payment.status == "pending":
         payment.status = "failed"
         payment.razorpay_payment_id = razorpay_payment_id
