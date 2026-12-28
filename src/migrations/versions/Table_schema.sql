@@ -1,5 +1,5 @@
 -- Yaadein Database Schema & Row Level Security (RLS) Policies
--- Latest Version: 2026-08-22
+-- Latest Version: 2026-12-27
 
 -- ============================================================
 -- 0. EXTENSIONS & CLEANUP
@@ -13,6 +13,8 @@ DROP TABLE IF EXISTS face_embeddings CASCADE;
 DROP TABLE IF EXISTS face_clusters CASCADE;
 DROP TABLE IF EXISTS face_consents CASCADE;
 DROP TABLE IF EXISTS payments CASCADE;
+DROP TABLE IF EXISTS invitation_assets CASCADE;
+DROP TABLE IF EXISTS invitations CASCADE;
 DROP TABLE IF EXISTS media CASCADE;
 DROP TABLE IF EXISTS guests CASCADE;
 DROP TABLE IF EXISTS events CASCADE;
@@ -106,6 +108,45 @@ CREATE TABLE media (
 CREATE INDEX idx_media_event_created ON media (event_id, created_at DESC);
 
 -- ============================================================
+-- 4b. INVITATIONS: Digital invitations (template id + text-only content)
+-- ============================================================
+CREATE TABLE invitations (
+  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_id         uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  template_id      text NOT NULL,
+  slug             text,
+  slug_reserved_at timestamptz,
+  status           text NOT NULL DEFAULT 'draft'
+                     CHECK (status IN ('draft', 'pending_payment', 'published', 'unpublished')),
+  content          jsonb NOT NULL DEFAULT '{}'::jsonb,
+  language         text NOT NULL DEFAULT 'en',
+  event_date       date,
+  event_id         uuid REFERENCES events(id) ON DELETE SET NULL,
+  show_gallery_pin boolean NOT NULL DEFAULT false,
+  published_at     timestamptz,
+  expires_at       timestamptz,
+  created_at       timestamptz DEFAULT now(),
+  updated_at       timestamptz DEFAULT now()
+);
+
+CREATE UNIQUE INDEX uq_invitations_slug ON invitations (slug);
+CREATE INDEX idx_invitations_owner_id ON invitations (owner_id);
+CREATE INDEX idx_invitations_expires_at ON invitations (expires_at);
+
+-- Processed photos of an invitation. Read and written by the API only (RLS on, no policy).
+CREATE TABLE invitation_assets (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  invitation_id uuid NOT NULL REFERENCES invitations(id) ON DELETE CASCADE,
+  kind          text NOT NULL CHECK (kind IN ('portrait', 'gallery')),
+  object_key    text NOT NULL,
+  width         integer NOT NULL,
+  height        integer NOT NULL,
+  size_bytes    integer NOT NULL,
+  created_at    timestamptz DEFAULT now()
+);
+
+CREATE INDEX idx_invitation_assets_invitation_id ON invitation_assets (invitation_id);
+-- ============================================================
 -- 5. PAYMENTS: Transaction and upgrade audit trail
 -- ============================================================
 CREATE TABLE payments (
@@ -117,6 +158,7 @@ CREATE TABLE payments (
   plan                text,
   user_id             uuid REFERENCES users(id) ON DELETE SET NULL,
   event_id            uuid REFERENCES events(id) ON DELETE SET NULL,
+  invitation_id       uuid REFERENCES invitations(id) ON DELETE SET NULL,
   razorpay_payment_id text,
   upgrade_trigger     text,
   created_at          timestamptz DEFAULT now()
@@ -124,6 +166,7 @@ CREATE TABLE payments (
 
 CREATE INDEX idx_payments_user_id ON payments(user_id);
 CREATE INDEX idx_payments_order_id ON payments(order_id);
+CREATE INDEX idx_payments_invitation_id ON payments(invitation_id);
 
 -- ============================================================
 -- 6. FACE CONSENTS: Privacy opt-in anchors (DPDP / GDPR Compliance)
@@ -273,6 +316,8 @@ ALTER TABLE events          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE guests          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE media           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payments        ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invitations     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invitation_assets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE face_consents   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE face_clusters   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE face_embeddings ENABLE ROW LEVEL SECURITY;
@@ -393,6 +438,29 @@ CREATE POLICY "Users can update own payments"
   TO authenticated 
   USING (auth.uid() = user_id);
 
+-- ------------------------------------------------------------
+-- INVITATIONS Table Policies
+-- (The public page /i/<slug> is served by the API, not by direct table reads.)
+-- ------------------------------------------------------------
+CREATE POLICY "Owners can view own invitations"
+  ON invitations FOR SELECT
+  TO authenticated
+  USING (auth.uid() = owner_id);
+
+CREATE POLICY "Owners can create invitations"
+  ON invitations FOR INSERT
+  TO authenticated
+  WITH CHECK (auth.uid() = owner_id);
+
+CREATE POLICY "Owners can update own invitations"
+  ON invitations FOR UPDATE
+  TO authenticated
+  USING (auth.uid() = owner_id);
+
+CREATE POLICY "Owners can delete own invitations"
+  ON invitations FOR DELETE
+  TO authenticated
+  USING (auth.uid() = owner_id);
 -- ------------------------------------------------------------
 -- FACE CONSENTS Table Policies
 -- ------------------------------------------------------------

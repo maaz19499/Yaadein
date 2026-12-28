@@ -197,9 +197,13 @@ class R2StorageService:
         except ClientError as e:
             logger.warning("Failed to delete object %s from R2: %s", object_key, e)
 
-    def delete_objects(self, object_keys: list[str]) -> None:
+    def delete_objects(self, object_keys: list[str], *, strict: bool = False) -> None:
         """
         Deletes multiple objects from S3/R2 storage in batches.
+
+        By default a failed batch is logged and skipped. With ``strict=True`` the
+        error is raised instead, for callers that must not drop their own record of
+        a file that is still there.
         """
         valid_keys = [k for k in object_keys if k]
         if not valid_keys:
@@ -221,3 +225,5 @@ class R2StorageService:
                 )
             except ClientError as e:
                 logger.warning("Failed to batch delete objects from R2: %s", e)
+                if strict:
+                    raise

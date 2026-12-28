@@ -1,5 +1,9 @@
 from dataclasses import dataclass
 
+# Digital invitations are a flat-price product (paise). The server owns this value;
+# the client never sends an amount.
+INVITATION_PRICE_PAISE = 149900
+
 
 @dataclass(frozen=True)
 class Plan:
