@@ -32,7 +32,7 @@ class Settings(BaseSettings):
 
     # Browser origins allowed to call the API (JSON list in the environment).
     # Auth uses the Authorization header, so cookies/credentials are not needed.
-    CORS_ORIGINS: list[str] = ["http://localhost:3000"]
+CORS_ORIGINS=["https://dev.yaadein.online","https://www.yaadein.online","https://yaadein.online","http://localhost:3000"]
 
     # Public base URL that serves objects in the bucket (CDN or public R2 domain).
     # Falls back to "<R2_ENDPOINT_URL>/<R2_BUCKET_NAME>", which matches the thumbnail
