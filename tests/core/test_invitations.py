@@ -90,7 +90,7 @@ def test_templates_and_languages() -> None:
     assert is_allowed_template("birthday-dino-safari")
     assert not is_allowed_template("graduation-classic")
     assert not is_allowed_template("")
-    assert len(ALLOWED_TEMPLATE_IDS) == 27
+    assert len(ALLOWED_TEMPLATE_IDS) == 45
     assert ALLOWED_LANGUAGES == {"en", "kn", "ta", "te", "ml"}
     assert is_allowed_language("ta")
     assert not is_allowed_language("hi")
