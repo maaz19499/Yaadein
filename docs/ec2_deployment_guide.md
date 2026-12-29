@@ -235,6 +235,18 @@ docker compose -f docker-compose.prod.yml logs -f
 
 To deploy code updates in the future without CodeDeploy:
 
+### Connect to Your Instance via SSH
+
+Open your terminal or Git Bash:
+
+```bash
+# Set key permissions
+chmod 400 ~/.ssh/yaadein-ec2-key.pem
+
+# Connect via Public IP
+ssh -i ~/.ssh/yaadein-ec2-key.pem ubuntu@13.203.74.97
+```
+
 ```bash
 cd /home/ubuntu/Yaadein
 git pull origin main
